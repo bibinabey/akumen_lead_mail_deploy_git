@@ -1,10 +1,19 @@
 import os
 import re
 import json
+import hashlib
 import logging
 import requests
 import azure.functions as func
+from typing import Optional
 from azure.storage.queue import QueueClient
+from azure.data.tables import TableServiceClient, UpdateMode
+from azure.core import MatchConditions
+from azure.core.exceptions import (
+    ResourceExistsError,
+    ResourceNotFoundError,
+    ResourceModifiedError,
+)
 from datetime import datetime, timezone, timedelta
 
 logging.basicConfig(level=logging.INFO)
@@ -27,6 +36,10 @@ TOKEN_URL             = os.environ["TOKEN_URL"]
 CRM_URL               = os.environ["CRM_URL"]
 SENDER_EMAIL          = os.environ["SENDER_EMAIL"]
 ALERT_EMAIL           = os.environ["ALERT_EMAIL"]
+
+# ── Dedupe config (NEW) ───────────────────────────────────────────────────────
+DEDUPE_TABLE_NAME  = "leaddedupe"
+PROCESSING_TIMEOUT = timedelta(minutes=5)   # a "processing" claim older than this is treated as crashed
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)
 
@@ -63,6 +76,7 @@ EMAIL_TYPE_RULES = [
 ]
 
 COURSE_DB = {
+    # ── existing ──
     "data engineering": "Data Engineering",
     "cloud devops": "Cloud & DevOps",
     "cloud & devops": "Cloud & DevOps",
@@ -70,7 +84,120 @@ COURSE_DB = {
     "dynamic 365 crm": "Dynamic 365 CRM",
     "cloud devops weekend": "Cloud & DevOps - Weekend",
     "power platform & dynamic 365 crm": "Power Platform & Dynamic 365 CRM",
+
+    # ── new ──
+    "hr basics": "HR Basics",
+    "hr advanced": "HR Advanced",
+    "ai automation engineering": "AI Automation Engineering",
+    "ai for finance": "AI for Finance",
+    "ai for sales": "AI for Sales",
+    "ai-native full stack engineering": "AI-Native Full Stack Engineering",
+    "python, ai & git": "Python, AI & Git",
+    "aws cloud mastery": "AWS Cloud Mastery",
+    "google cloud platform": "Google Cloud Platform",
+    "machine learning, deep learning & reinforcement learning": "Machine Learning, Deep Learning & Reinforcement Learning",
+    "prompt engineering": "Prompt Engineering",
+    "advanced scrum master & agile project management": "Advanced Scrum Master & Agile Project Management",
+    "databricks": "Databricks",
+    "tableau challenge": "Tableau Challenge",
+    "collibra data governance": "Collibra Data Governance",
+    "microsoft fabric engineering": "Microsoft Fabric Engineering",
+    "snowflake data engineering": "Snowflake Data Engineering",
+    "data science with microsoft azure": "Data Science with Microsoft Azure",
+    "data analytics & bi": "Data Analytics & BI",
+    "ai-augmented software development": "AI-Augmented Software Development",
+    "dynamic 365 crm consulting": "Dynamic 365 CRM Consulting",
+    "low-code / no-code": "Low-Code / No-Code",
 }
+
+# ── Message-id dedupe helpers (NEW) ───────────────────────────────────────────
+#
+# Each Graph message_id is a row in Azure Table Storage:
+#   PartitionKey = "msg"
+#   RowKey       = sha256(message_id)
+#   status       = "processing" | "done"
+#   ts           = ISO timestamp (UTC)
+#
+# Flow:  claim -> process -> mark done   |   on failure -> release claim
+# A failed attempt releases its claim, so Azure's queue retry can run again.
+# A hard crash (no exception) leaves "processing", which expires after
+# PROCESSING_TIMEOUT so the retry is not blocked forever.
+
+_dedupe_table = None
+
+def _get_table():
+    global _dedupe_table
+    if _dedupe_table is None:
+        _dedupe_table = TableServiceClient.from_connection_string(
+            STORAGE_CONN
+        ).create_table_if_not_exists(DEDUPE_TABLE_NAME)
+    return _dedupe_table
+
+def _claim_message(message_id: str) -> Optional[str]:
+    """Returns the RowKey if we own this message_id, or None if it is a duplicate."""
+    table   = _get_table()
+    row_key = hashlib.sha256(message_id.encode("utf-8")).hexdigest()
+    now     = datetime.now(timezone.utc)
+    entity  = {
+        "PartitionKey": "msg",
+        "RowKey":       row_key,
+        "status":       "processing",
+        "ts":           now.isoformat(),
+    }
+
+    try:
+        table.create_entity(entity)
+        return row_key
+    except ResourceExistsError:
+        pass
+
+    try:
+        existing = table.get_entity("msg", row_key)
+    except ResourceNotFoundError:
+        # Released between the two calls — try once more
+        try:
+            table.create_entity(entity)
+            return row_key
+        except ResourceExistsError:
+            return None
+
+    age    = now - datetime.fromisoformat(existing["ts"])
+    status = existing.get("status", "done")
+
+    # Only a stuck "processing" claim can be taken over; "done" is a real duplicate
+    if status == "processing" and age > PROCESSING_TIMEOUT:
+        try:
+            table.update_entity(
+                entity,
+                mode=UpdateMode.REPLACE,
+                etag=existing.metadata["etag"],
+                match_condition=MatchConditions.IfNotModified,
+            )
+            return row_key
+        except ResourceModifiedError:
+            return None
+
+    return None
+
+def _mark_message_done(row_key: str):
+    try:
+        _get_table().upsert_entity(
+            {
+                "PartitionKey": "msg",
+                "RowKey":       row_key,
+                "status":       "done",
+                "ts":           datetime.now(timezone.utc).isoformat(),
+            },
+            mode=UpdateMode.MERGE,
+        )
+    except Exception:
+        logger.exception("Could not mark message claim as done")
+
+def _release_message(row_key: str):
+    try:
+        _get_table().delete_entity("msg", row_key)
+    except Exception:
+        logger.warning("Could not release message claim (it will expire on its own)")
 
 # ── email type ──────────────────────────────────────────────────────────────
 def detect_email_type(subject: str) -> str:
@@ -92,20 +219,37 @@ def detect_email_type(subject: str) -> str:
     return "Unknown"
 
 # ── Auth helpers ──────────────────────────────────────────────────────────────
-
 def get_graph_token():
-    """Graph API token using client credentials (for mailbox access)."""
     res = requests.post(
         f"https://login.microsoftonline.com/{TENANT_ID}/oauth2/v2.0/token",
         data={
-            "grant_type":    "client_credentials",
-            "client_id":     CLIENT_ID,
+            "grant_type": "client_credentials",
+            "client_id": CLIENT_ID,
             "client_secret": CLIENT_SECRET,
-            "scope":         "https://graph.microsoft.com/.default",
+            "scope": "https://graph.microsoft.com/.default",
         },
+        timeout=30,
     )
+
+    if not res.ok:
+        logger.error(f"Graph token request failed: {res.status_code}")
+        logger.error(f"Graph token error response: {res.text}")
+
     res.raise_for_status()
     return res.json()["access_token"]
+# def get_graph_token():
+#     """Graph API token using client credentials (for mailbox access)."""
+#     res = requests.post(
+#         f"https://login.microsoftonline.com/{TENANT_ID}/oauth2/v2.0/token",
+#         data={
+#             "grant_type":    "client_credentials",
+#             "client_id":     CLIENT_ID,
+#             "client_secret": CLIENT_SECRET,
+#             "scope":         "https://graph.microsoft.com/.default",
+#         },
+#     )
+#     res.raise_for_status()
+#     return res.json()["access_token"]
 
 def graph_headers():
     return {"Authorization": f"Bearer {get_graph_token()}"}
@@ -139,11 +283,19 @@ def normalize_course(text: str) -> str:
 def map_course_to_db(course_value: str) -> str:
     normalized = normalize_course(course_value)
 
+    # Pick the LONGEST matching key, so "snowflake data engineering" is not
+    # swallowed by the shorter "data engineering" (dict order no longer matters)
+    best_len   = 0
+    best_value = None
     for key, db_value in COURSE_DB.items():
         key_normalized = normalize_course(key)
 
-        if key_normalized in normalized:
-            return db_value
+        if key_normalized in normalized and len(key_normalized) > best_len:
+            best_len   = len(key_normalized)
+            best_value = db_value
+
+    if best_value is not None:
+        return best_value
 
     return normalized  # return processed value
 # ── Webhook trigger ───────────────────────────────────────────────────────────
@@ -221,7 +373,26 @@ def process_queue(msg: func.QueueMessage):
 
 # ── Core processing ───────────────────────────────────────────────────────────
 
-def process_message(message_id: str, dequeue_count:int):
+def process_message(message_id: str, dequeue_count: int):
+    """
+    Dedupe wrapper (NEW): claims the Graph message_id so the same email is never
+    processed twice. If processing fails, the claim is released so Azure's
+    queue retry can run it again. The original logic lives in _process_message.
+    """
+    msg_key = _claim_message(message_id)
+    if not msg_key:
+        logger.info(f"Duplicate Graph message_id — skipping: {message_id}")
+        return
+
+    try:
+        _process_message(message_id, dequeue_count)
+    except Exception:
+        _release_message(msg_key)   # allow the retry to go through
+        raise
+    else:
+        _mark_message_done(msg_key)
+
+def _process_message(message_id: str, dequeue_count: int):
     """Fetch the email from Graph, validate, parse, and send to CRM."""
     res = requests.get(
         f"https://graph.microsoft.com/v1.0/users/{MAILBOX}/messages/{message_id}",
